@@ -39,6 +39,7 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.autellix import AUTELLIX_POLICIES, AutellixProcessTable
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -183,6 +184,8 @@ class Scheduler(SchedulerInterface):
         # requests skipped in waiting flow due async deps or constraints.
         self.skipped_waiting = create_request_queue(self.policy)
         self.running: list[Request] = []
+        self.autellix_policy = self.policy.value
+        self.autellix_process_table = AutellixProcessTable()
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -344,6 +347,72 @@ class Scheduler(SchedulerInterface):
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
 
+
+    def _is_autellix_policy(self) -> bool:
+        return self.autellix_policy in AUTELLIX_POLICIES
+
+    def _prepare_autellix_request(self, request: Request, timestamp: float) -> None:
+        if not self._is_autellix_policy():
+            return
+        self.autellix_process_table.on_call_ready(request, timestamp)
+        self.autellix_process_table.assign_initial_queue(
+            request, self.autellix_policy
+        )
+
+    def _autellix_queue_order_key(self, request: Request) -> tuple[int, float, str]:
+        return (
+            int(getattr(request, "autellix_queue_index", 0)),
+            request.arrival_time,
+            request.request_id,
+        )
+
+    def _autellix_next_waiting_request(self) -> Request | None:
+        request_queue = self._select_waiting_queue_for_scheduling()
+        if request_queue is None:
+            return None
+        return request_queue.peek_request()
+
+    def _autellix_waiting_precedes_running(self, request: Request) -> bool:
+        if not self._is_autellix_policy():
+            return False
+        waiting_req = self._autellix_next_waiting_request()
+        return waiting_req is not None and self._autellix_queue_order_key(
+            waiting_req
+        ) < self._autellix_queue_order_key(request)
+
+    def _maybe_preempt_for_autellix_waiting(self, timestamp: float) -> None:
+        if not self._is_autellix_policy() or not self.running:
+            return
+
+        while self.running and (self.waiting or self.skipped_waiting):
+            num_running = len(self.running) + self.num_waiting_for_streaming_input
+            if num_running < self.max_num_running_reqs:
+                return
+
+            waiting_req = self._autellix_next_waiting_request()
+            if waiting_req is None:
+                return
+
+            victim = max(self.running, key=self._autellix_queue_order_key)
+            if self._autellix_queue_order_key(
+                waiting_req
+            ) >= self._autellix_queue_order_key(victim):
+                return
+
+            self.running.remove(victim)
+            self._preempt_request(victim, timestamp)
+
+    def _update_autellix_priorities(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> None:
+        if not self._is_autellix_policy():
+            return
+
+        self.autellix_process_table.add_waiting(self.waiting)
+        self.autellix_process_table.add_waiting(self.skipped_waiting)
+        if self.autellix_process_table.on_step_end(self.running):
+            self.running.sort(key=self._autellix_queue_order_key)
+
     def _mamba_block_aligned_split(
         self,
         request: Request,
@@ -452,6 +521,9 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.new_step_starts()
 
+        if self._is_autellix_policy():
+            self._maybe_preempt_for_autellix_waiting(scheduled_timestamp)
+
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         defer_prefills = (
@@ -462,6 +534,8 @@ class Scheduler(SchedulerInterface):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if self._autellix_waiting_precedes_running(request):
+                break
 
             if (
                 request.num_output_placeholders > 0
@@ -565,10 +639,14 @@ class Scheduler(SchedulerInterface):
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
+                    if self.policy == SchedulingPolicy.PRIORITY or self._is_autellix_policy():
                         preempted_req = max(
                             self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
+                            key=(
+                                self._autellix_queue_order_key
+                                if self._is_autellix_policy()
+                                else lambda r: (r.priority, r.arrival_time)
+                            ),
                         )
                         self.running.remove(preempted_req)
                         if preempted_req in scheduled_running_reqs:
@@ -969,6 +1047,7 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    self._prepare_autellix_request(request, scheduled_timestamp)
                     step_skipped_waiting.prepend_request(request)
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
@@ -1039,6 +1118,8 @@ class Scheduler(SchedulerInterface):
             # record whether it was capacity-bound.
             if not defer_prefills:
                 self.prefill_capacity_bound = bool(self.waiting)
+
+        self._update_autellix_priorities(num_scheduled_tokens)
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1191,7 +1272,11 @@ class Scheduler(SchedulerInterface):
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
         # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+        if self._is_autellix_policy():
+            self._prepare_autellix_request(request, timestamp)
+            self.waiting.add_request(request)
+        else:
+            self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -1667,6 +1752,10 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids
                 )
+                if self._is_autellix_policy() and new_token_ids:
+                    self.autellix_process_table.on_scheduled(
+                        request, len(new_token_ids)
+                    )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED
@@ -1898,6 +1987,7 @@ class Scheduler(SchedulerInterface):
         )
 
     def _enqueue_waiting_request(self, request: Request) -> None:
+        self._prepare_autellix_request(request, time.monotonic())
         if self._is_blocked_waiting_status(request.status):
             self.skipped_waiting.add_request(request)
         else:
@@ -1906,6 +1996,19 @@ class Scheduler(SchedulerInterface):
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
         if self.policy == SchedulingPolicy.FCFS:
             return self.skipped_waiting or self.waiting or None
+
+        if self._is_autellix_policy():
+            if self.waiting and self.skipped_waiting:
+                waiting_req = self.waiting.peek_request()
+                skipped_req = self.skipped_waiting.peek_request()
+                waiting_key = self._autellix_queue_order_key(waiting_req)
+                skipped_key = self._autellix_queue_order_key(skipped_req)
+                return (
+                    self.waiting
+                    if waiting_key <= skipped_key
+                    else self.skipped_waiting
+                )
+            return self.waiting or self.skipped_waiting or None
 
         # PRIORITY mode: compare queue heads when both queues are non-empty.
         if self.waiting and self.skipped_waiting:
@@ -2151,6 +2254,9 @@ class Scheduler(SchedulerInterface):
         if self.ec_connector is not None:
             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
             connector_delay_free_blocks |= ec_delay_free
+
+        if self._is_autellix_policy():
+            self.autellix_process_table.on_call_finished(request, time.monotonic())
 
         self.encoder_cache_manager.free(request)
         request_id = request.request_id

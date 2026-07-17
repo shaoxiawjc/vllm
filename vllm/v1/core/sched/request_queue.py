@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from enum import Enum
 
+from vllm.v1.core.sched.autellix import AutellixQueueConfig
 from vllm.v1.request import Request
 
 
@@ -15,6 +16,10 @@ class SchedulingPolicy(Enum):
 
     FCFS = "fcfs"
     PRIORITY = "priority"
+    AUTELLIX = "autellix"
+    MLFQ = "mlfq"
+    PLAS = "plas"
+    ATLAS = "atlas"
 
 
 class RequestQueue(ABC):
@@ -198,10 +203,100 @@ class PriorityRequestQueue(RequestQueue):
             yield heapq.heappop(heap_copy)
 
 
+class MultiLevelPriorityRequestQueue(RequestQueue):
+    """A bounded multi-level FIFO priority queue for Autellix policies.
+
+    Requests with a smaller Autellix queue index are served first. Within one
+    level the queue is FIFO by admission order. The level assignment is shared
+    with AutellixProcessTable through AutellixQueueConfig so PLAS/ATLAS/MLFQ use
+    the same bucket boundaries in both priority computation and queue storage.
+    """
+
+    def __init__(self, queue_config: AutellixQueueConfig | None = None) -> None:
+        self.config = queue_config or AutellixQueueConfig()
+        self.num_levels = self.config.num_queues
+        self._queues: list[deque[Request]] = [
+            deque() for _ in range(self.num_levels)
+        ]
+
+    def _level_for(self, request: Request) -> int:
+        explicit_level = getattr(request, "autellix_queue_index", None)
+        if explicit_level is not None:
+            return max(0, min(int(explicit_level), self.num_levels - 1))
+        priority = max(0, int(getattr(request, "priority", 0)))
+        return self.config.queue_for_priority(priority)
+
+    def _set_level_attrs(self, request: Request, level: int) -> None:
+        request.autellix_queue_index = level
+        request.autellix_mlfq_level = level
+        request.priority = level
+        if not hasattr(request, "autellix_level_service"):
+            request.autellix_level_service = 0
+
+    def add_request(self, request: Request) -> None:
+        level = self._level_for(request)
+        self._set_level_attrs(request, level)
+        self._queues[level].append(request)
+
+    def pop_request(self) -> Request:
+        for queue in self._queues:
+            if queue:
+                return queue.popleft()
+        raise IndexError("pop from empty multi-level queue")
+
+    def peek_request(self) -> Request:
+        for queue in self._queues:
+            if queue:
+                return queue[0]
+        raise IndexError("peek from empty multi-level queue")
+
+    def prepend_request(self, request: Request) -> None:
+        level = self._level_for(request)
+        self._set_level_attrs(request, level)
+        self._queues[level].appendleft(request)
+
+    def prepend_requests(self, requests: RequestQueue) -> None:
+        for request in reversed(list(requests)):
+            self.prepend_request(request)
+
+    def remove_request(self, request: Request) -> None:
+        for queue in self._queues:
+            try:
+                queue.remove(request)
+                return
+            except ValueError:
+                pass
+        raise ValueError("request not in multi-level queue")
+
+    def remove_requests(self, requests: Iterable[Request]) -> None:
+        requests_to_remove = requests if isinstance(requests, set) else set(requests)
+        for queue in self._queues:
+            kept = [req for req in queue if req not in requests_to_remove]
+            queue.clear()
+            queue.extend(kept)
+
+    def __bool__(self) -> bool:
+        return any(self._queues)
+
+    def __len__(self) -> int:
+        return sum(len(queue) for queue in self._queues)
+
+    def __iter__(self) -> Iterator[Request]:
+        for queue in self._queues:
+            yield from queue
+
+
 def create_request_queue(policy: SchedulingPolicy) -> RequestQueue:
     """Create request queue based on scheduling policy."""
     if policy == SchedulingPolicy.PRIORITY:
         return PriorityRequestQueue()
+    elif policy in (
+        SchedulingPolicy.AUTELLIX,
+        SchedulingPolicy.MLFQ,
+        SchedulingPolicy.PLAS,
+        SchedulingPolicy.ATLAS,
+    ):
+        return MultiLevelPriorityRequestQueue()
     elif policy == SchedulingPolicy.FCFS:
         return FCFSRequestQueue()
     else:

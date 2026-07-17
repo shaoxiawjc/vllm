@@ -103,6 +103,37 @@ class Request:
         # E/P/D: Connector-specific encoder-cache transfer parameters.
         self.ec_transfer_params: dict[str, Any] | None = None
 
+        extra_args = (
+            sampling_params.extra_args
+            if sampling_params is not None and sampling_params.extra_args is not None
+            else {}
+        )
+        autellix_meta = extra_args.get("autellix") or {}
+        if not isinstance(autellix_meta, dict):
+            autellix_meta = {}
+        fallback_parts = request_id.split(":")
+        fallback_program_id = fallback_parts[0] if fallback_parts else request_id
+        fallback_call_id = fallback_parts[1] if len(fallback_parts) > 1 else request_id
+        self.autellix_policy = str(autellix_meta.get("policy", "autellix"))
+        self.autellix_program_id = str(
+            autellix_meta.get("program_id", fallback_program_id)
+        )
+        self.autellix_call_id = str(autellix_meta.get("call_id", fallback_call_id))
+        self.autellix_thread_id = str(autellix_meta.get("thread_id", "main"))
+        parent_call_ids = autellix_meta.get("parent_call_ids", ())
+        if parent_call_ids is None:
+            parent_call_ids = ()
+        self.autellix_parent_call_ids = tuple(str(parent) for parent in parent_call_ids)
+        engine_id = autellix_meta.get("engine_id")
+        self.autellix_engine_id = int(engine_id) if engine_id is not None else None
+        self.autellix_inherited_priority = 0
+        self.autellix_queue_index = 0
+        self.autellix_quantum_left = 0
+        self.autellix_scheduler_service_steps = 0
+        self.autellix_scheduler_wait_steps = 0
+        self.autellix_ready_recorded = False
+        self.autellix_finished_recorded = False
+
         if pooling_params is not None:
             # Pooling models.
             self.max_tokens = 1
